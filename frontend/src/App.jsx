@@ -1,122 +1,180 @@
-import { useState } from 'react'
-import heroImg from './assets/hero.png'
-import reactLogo from './assets/react.svg'
-import viteLogo from './assets/vite.svg'
-import './App.css'
+/**
+ * Call spike: validates a WebRTC call between browser tabs.
+ *
+ * Signaling (offer, answer, ICE candidates) goes through the Socket.IO server;
+ * media flows peer-to-peer. State is kept per remote peer (mesh topology), so
+ * the same logic extends to MAX_PEERS participants.
+ *
+ * NOTE: spike code. The call logic will move into reusable modules once rooms
+ * and authentication exist.
+ * TODO(FR-13): handle failures of the async WebRTC calls and failed connections.
+ * TODO(FR-5, FR-6, FR-7): mute and camera toggles, screen sharing.
+ */
+import { useEffect, useRef, useState } from 'react';
+import { socket } from './socket';
 
-function App() {
-  const [count, setCount] = useState(0)
+// Public STUN only. Peers behind symmetric NATs or strict firewalls need a
+// TURN relay, which is out of scope (see "Known limitations" in the requirements).
+const ICE_SERVERS = [{ urls: 'stun:stun.l.google.com:19302' }];
 
-  return (
-    <>
-      <section id="center">
-        <div className="hero">
-          <img src={heroImg} className="base" width="170" height="179" alt="" />
-          <img src={reactLogo} className="framework" alt="React logo" />
-          <img src={viteLogo} className="vite" alt="Vite logo" />
-        </div>
-        <div>
-          <h1>Get started</h1>
-          <p>
-            Edit <code>src/App.jsx</code> and save to test <code>HMR</code>
-          </p>
-        </div>
-        <button
-          type="button"
-          className="counter"
-          onClick={() => setCount((count) => count + 1)}
-        >
-          Count is {count}
-        </button>
-      </section>
+function RemoteVideo({ stream }) {
+  const ref = useRef(null);
 
-      <div className="ticks"></div>
+  // srcObject cannot be set declaratively in JSX.
+  useEffect(() => {
+    if (ref.current) ref.current.srcObject = stream;
+  }, [stream]);
 
-      <section id="next-steps">
-        <div id="docs">
-          <svg className="icon" role="presentation" aria-hidden="true">
-            <use href="/icons.svg#documentation-icon"></use>
-          </svg>
-          <h2>Documentation</h2>
-          <p>Your questions, answered</p>
-          <ul>
-            <li>
-              <a href="https://vite.dev/" target="_blank">
-                <img className="logo" src={viteLogo} alt="" />
-                Explore Vite
-              </a>
-            </li>
-            <li>
-              <a href="https://react.dev/" target="_blank">
-                <img className="button-icon" src={reactLogo} alt="" />
-                Learn more
-              </a>
-            </li>
-          </ul>
-        </div>
-        <div id="social">
-          <svg className="icon" role="presentation" aria-hidden="true">
-            <use href="/icons.svg#social-icon"></use>
-          </svg>
-          <h2>Connect with us</h2>
-          <p>Join the Vite community</p>
-          <ul>
-            <li>
-              <a href="https://github.com/vitejs/vite" target="_blank">
-                <svg
-                  className="button-icon"
-                  role="presentation"
-                  aria-hidden="true"
-                >
-                  <use href="/icons.svg#github-icon"></use>
-                </svg>
-                GitHub
-              </a>
-            </li>
-            <li>
-              <a href="https://chat.vite.dev/" target="_blank">
-                <svg
-                  className="button-icon"
-                  role="presentation"
-                  aria-hidden="true"
-                >
-                  <use href="/icons.svg#discord-icon"></use>
-                </svg>
-                Discord
-              </a>
-            </li>
-            <li>
-              <a href="https://x.com/vite_js" target="_blank">
-                <svg
-                  className="button-icon"
-                  role="presentation"
-                  aria-hidden="true"
-                >
-                  <use href="/icons.svg#x-icon"></use>
-                </svg>
-                X.com
-              </a>
-            </li>
-            <li>
-              <a href="https://bsky.app/profile/vite.dev" target="_blank">
-                <svg
-                  className="button-icon"
-                  role="presentation"
-                  aria-hidden="true"
-                >
-                  <use href="/icons.svg#bluesky-icon"></use>
-                </svg>
-                Bluesky
-              </a>
-            </li>
-          </ul>
-        </div>
-      </section>
-
-      <div className="ticks"></div>
-      <section id="spacer"></section>
-    </>
-  )
+  return <video ref={ref} autoPlay playsInline style={{ width: 320, margin: 8 }} />;
 }
 
-export default App
+export default function App() {
+  const localVideo = useRef(null);
+  const localStream = useRef(null);
+
+  // Refs rather than state: updating them must not trigger a re-render.
+  const peerConnections = useRef(new Map()); // peerId -> RTCPeerConnection
+  // ICE candidates received before the remote description is set; applied once it is.
+  const pendingCandidates = useRef(new Map()); // peerId -> RTCIceCandidateInit[]
+
+  const [status, setStatus] = useState('Not started');
+  const [remotes, setRemotes] = useState({}); // peerId -> MediaStream
+
+  /** Creates the connection to `peerId` and publishes the local tracks on it. */
+  function createPeer(peerId) {
+    const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
+
+    localStream.current.getTracks().forEach((t) => pc.addTrack(t, localStream.current));
+
+    pc.onicecandidate = (e) => {
+      if (e.candidate) socket.emit('webrtc:ice', { to: peerId, data: e.candidate.toJSON() });
+    };
+    pc.ontrack = (e) => setRemotes((r) => ({ ...r, [peerId]: e.streams[0] }));
+    pc.onconnectionstatechange = () => console.log('peer', peerId, pc.connectionState);
+
+    peerConnections.current.set(peerId, pc);
+    return pc;
+  }
+
+  /** Closes the connection to `peerId` and drops its stream. */
+  function closePeer(peerId) {
+    peerConnections.current.get(peerId)?.close();
+    peerConnections.current.delete(peerId);
+    pendingCandidates.current.delete(peerId);
+    setRemotes((r) => {
+      const next = { ...r };
+      delete next[peerId];
+      return next;
+    });
+  }
+
+  useEffect(() => {
+    // Stable reference to the Map for the cleanup function below.
+    const connections = peerConnections.current;
+
+    async function flushCandidates(peerId, pc) {
+      const queued = pendingCandidates.current.get(peerId) || [];
+      pendingCandidates.current.delete(peerId);
+      for (const c of queued) await pc.addIceCandidate(c);
+    }
+
+    // Answerer side: a newcomer sent an offer.
+    async function onOffer({ from, data }) {
+      if (!localStream.current) return;
+      const pc = peerConnections.current.get(from) || createPeer(from);
+      await pc.setRemoteDescription(data);
+      await flushCandidates(from, pc);
+      const answer = await pc.createAnswer();
+      await pc.setLocalDescription(answer);
+      socket.emit('webrtc:answer', { to: from, data: { type: answer.type, sdp: answer.sdp } });
+    }
+
+    async function onAnswer({ from, data }) {
+      const pc = peerConnections.current.get(from);
+      if (!pc) return;
+      await pc.setRemoteDescription(data);
+      await flushCandidates(from, pc);
+    }
+
+    async function onIce({ from, data }) {
+      const pc = peerConnections.current.get(from);
+      if (pc && pc.remoteDescription) {
+        await pc.addIceCandidate(data);
+      } else {
+        const list = pendingCandidates.current.get(from) || [];
+        pendingCandidates.current.set(from, [...list, data]);
+      }
+    }
+
+    socket.on('webrtc:offer', onOffer);
+    socket.on('webrtc:answer', onAnswer);
+    socket.on('webrtc:ice', onIce);
+    socket.on('peer-left', closePeer);
+
+    return () => {
+      socket.off('webrtc:offer', onOffer);
+      socket.off('webrtc:answer', onAnswer);
+      socket.off('webrtc:ice', onIce);
+      socket.off('peer-left', closePeer);
+      connections.forEach((pc) => pc.close());
+      socket.disconnect();
+    };
+  }, []);
+
+  async function startCamera() {
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
+      localStream.current = stream;
+      localVideo.current.srcObject = stream;
+      setStatus('Camera on');
+    } catch (err) {
+      setStatus('Camera error: ' + err.message);
+    }
+  }
+
+  function joinRoom() {
+    if (!localStream.current) return setStatus('Start the camera first');
+    if (socket.connected) return;
+
+    socket.connect();
+    socket.emit('room:join', 'test-room', async (res) => {
+      if (res.error) {
+        socket.disconnect();
+        return setStatus(res.error);
+      }
+      setStatus('Joined test-room');
+
+      // The newcomer is always the offerer, which avoids glare (both sides
+      // sending an offer at the same time).
+      for (const peerId of res.peers) {
+        const pc = createPeer(peerId);
+        const offer = await pc.createOffer();
+        await pc.setLocalDescription(offer);
+        socket.emit('webrtc:offer', { to: peerId, data: { type: offer.type, sdp: offer.sdp } });
+      }
+    });
+  }
+
+  function leaveRoom() {
+    [...peerConnections.current.keys()].forEach(closePeer);
+    socket.disconnect();
+    setStatus('Left the room');
+  }
+
+  return (
+    <div style={{ padding: 20 }}>
+      <h1>Call spike</h1>
+      <p>Status: {status}</p>
+      <button onClick={startCamera}>Start camera</button>{' '}
+      <button onClick={joinRoom}>Join room</button>{' '}
+      <button onClick={leaveRoom}>Leave room</button>
+      <p>Connected peers: {Object.keys(remotes).length}</p>
+      <div style={{ display: 'flex', flexWrap: 'wrap' }}>
+        <video ref={localVideo} autoPlay playsInline muted style={{ width: 320, margin: 8 }} />
+        {Object.entries(remotes).map(([id, stream]) => (
+          <RemoteVideo key={id} stream={stream} />
+        ))}
+      </div>
+    </div>
+  );
+}
