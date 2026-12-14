@@ -29,3 +29,13 @@ Chronological record of what was built and the decisions behind it.
 - Decision: room access is link-based. The 12-character random code is the access secret. Ended rooms are still returned with `status: "ended"` so clients can explain why joining failed. Only the owner can end a room.
 - Tests: about 21 feature tests (PHPUnit) run against an in-memory SQLite database. They cover registration, hashing, duplicate emails, rate limiting, token expiry, logout, and room ownership.
 - Known limitations: no email verification or password reset; login performs no constant-time check for unknown emails; tokens are not revoked on already-open sockets (see requirements, known limitations).
+
+## Step 3: React authentication, home page and room entry (complete)
+
+- Pages: login, register, home (create room, join by code or link), room entry (checks that the room exists and is active, shows the shareable link), not-found. The Step 1 call spike moved to `pages/CallSpike.jsx` at `/spike` and is reused in Step 5.
+- Routing: React Router in declarative mode (`BrowserRouter`), imported from `react-router` (the separate `react-router-dom` package was removed in v8). `RequireAuth` protects pages and returns users to the page they asked for; `GuestOnly` keeps signed-in users off the login pages and is the single place that decides where to go after signing in.
+- Decision: one API client (`api.js`) attaches the Bearer token and `Accept: application/json`. A 401 on an authenticated call ends the session; wrong credentials answer 422, so they never log a user out by accident.
+- Decision: the token is stored in `localStorage` so a refresh keeps the session. Trade-off: a cross-site scripting flaw could read it. Mitigation: the app never renders user-provided text as HTML, tokens expire after 8 hours, and logout deletes the token on the server.
+- Decision: logout also disconnects the realtime socket so a connection cannot outlive the session.
+- Verified manually (19-point checklist): registration, duplicate email, login, wrong password, session restore, sign-out, protected routes with return-to-page, room creation and joining, unknown and invalid codes, expired or invalid token, server down, CORS with no console errors. Lint, production build and `npm audit` are clean.
+- Known limitations: no refresh tokens (the session ends after 8 hours), no automated frontend tests, the room page does not contain the call yet.
