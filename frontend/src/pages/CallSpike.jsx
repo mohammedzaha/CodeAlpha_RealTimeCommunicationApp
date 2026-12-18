@@ -1,16 +1,20 @@
 /**
  * Call spike: validates a WebRTC call between browser tabs.
  *
+ * Usage: create a room on the home page, then open /spike?room=<code> in two
+ * tabs. The realtime server authenticates the socket with the session token
+ * and verifies the room with the Laravel API before letting anyone join.
+ *
  * Signaling (offer, answer, ICE candidates) goes through the Socket.IO server;
  * media flows peer-to-peer. State is kept per remote peer (mesh topology), so
- * the same logic extends to MAX_PEERS participants.
+ * the same logic extends to the room size limit.
  *
- * NOTE: spike code. The call logic will move into reusable modules once rooms
- * and authentication exist.
+ * NOTE: spike code, replaced by the real room page in the next step.
  * TODO(FR-13): handle failures of the async WebRTC calls and failed connections.
  * TODO(FR-5, FR-6, FR-7): mute and camera toggles, screen sharing.
  */
 import { useEffect, useRef, useState } from 'react';
+import { useSearchParams } from 'react-router';
 import { socket } from '../socket.js';
 
 // Public STUN only. Peers behind symmetric NATs or strict firewalls need a
@@ -29,6 +33,9 @@ function RemoteVideo({ stream }) {
 }
 
 export default function CallSpike() {
+  const [params] = useSearchParams();
+  const roomCode = params.get('room');
+
   const localVideo = useRef(null);
   const localStream = useRef(null);
 
@@ -39,6 +46,7 @@ export default function CallSpike() {
 
   const [status, setStatus] = useState('Not started');
   const [remotes, setRemotes] = useState({}); // peerId -> MediaStream
+  const [members, setMembers] = useState({}); // peerId -> display name
 
   /** Creates the connection to `peerId` and publishes the local tracks on it. */
   function createPeer(peerId) {
@@ -106,16 +114,37 @@ export default function CallSpike() {
       }
     }
 
+    function onPeerJoined({ id, user }) {
+      setMembers((m) => ({ ...m, [id]: user.name }));
+    }
+
+    function onPeerLeft(id) {
+      closePeer(id);
+      setMembers((m) => {
+        const next = { ...m };
+        delete next[id];
+        return next;
+      });
+    }
+
+    function onConnectError(err) {
+      setStatus(`Realtime connection refused: ${err.message}`);
+    }
+
     socket.on('webrtc:offer', onOffer);
     socket.on('webrtc:answer', onAnswer);
     socket.on('webrtc:ice', onIce);
-    socket.on('peer-left', closePeer);
+    socket.on('peer-joined', onPeerJoined);
+    socket.on('peer-left', onPeerLeft);
+    socket.on('connect_error', onConnectError);
 
     return () => {
       socket.off('webrtc:offer', onOffer);
       socket.off('webrtc:answer', onAnswer);
       socket.off('webrtc:ice', onIce);
-      socket.off('peer-left', closePeer);
+      socket.off('peer-joined', onPeerJoined);
+      socket.off('peer-left', onPeerLeft);
+      socket.off('connect_error', onConnectError);
       connections.forEach((pc) => pc.close());
       socket.disconnect();
     };
@@ -134,19 +163,21 @@ export default function CallSpike() {
 
   function joinRoom() {
     if (!localStream.current) return setStatus('Start the camera first');
+    if (!roomCode) return setStatus('Add ?room=CODE to the address');
     if (socket.connected) return;
 
     socket.connect();
-    socket.emit('room:join', 'test-room', async (res) => {
+    socket.emit('room:join', roomCode, async (res) => {
       if (res.error) {
         socket.disconnect();
         return setStatus(res.error);
       }
-      setStatus('Joined test-room');
+      setStatus(`Joined room ${roomCode}`);
+      setMembers(Object.fromEntries(res.peers.map((p) => [p.id, p.user.name])));
 
       // The newcomer is always the offerer, which avoids glare (both sides
       // sending an offer at the same time).
-      for (const peerId of res.peers) {
+      for (const { id: peerId } of res.peers) {
         const pc = createPeer(peerId);
         const offer = await pc.createOffer();
         await pc.setLocalDescription(offer);
@@ -157,6 +188,7 @@ export default function CallSpike() {
 
   function leaveRoom() {
     [...peerConnections.current.keys()].forEach(closePeer);
+    setMembers({});
     socket.disconnect();
     setStatus('Left the room');
   }
@@ -164,10 +196,12 @@ export default function CallSpike() {
   return (
     <div style={{ padding: 20 }}>
       <h1>Call spike</h1>
+      <p>Room: {roomCode ?? 'none (add ?room=CODE to the address)'}</p>
       <p>Status: {status}</p>
       <button onClick={startCamera}>Start camera</button>{' '}
       <button onClick={joinRoom}>Join room</button>{' '}
       <button onClick={leaveRoom}>Leave room</button>
+      <p>Others in the room: {Object.values(members).join(', ') || 'nobody yet'}</p>
       <p>Connected peers: {Object.keys(remotes).length}</p>
       <div style={{ display: 'flex', flexWrap: 'wrap' }}>
         <video ref={localVideo} autoPlay playsInline muted style={{ width: 320, margin: 8 }} />

@@ -39,6 +39,9 @@ export const setToken = (value) => {
   token = value;
 };
 
+/** Current session token, read by the realtime socket handshake. */
+export const getToken = () => token;
+
 export const setUnauthorizedHandler = (handler) => {
   onUnauthorized = handler;
 };

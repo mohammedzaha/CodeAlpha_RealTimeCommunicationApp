@@ -39,3 +39,15 @@ Chronological record of what was built and the decisions behind it.
 - Decision: logout also disconnects the realtime socket so a connection cannot outlive the session.
 - Verified manually (19-point checklist): registration, duplicate email, login, wrong password, session restore, sign-out, protected routes with return-to-page, room creation and joining, unknown and invalid codes, expired or invalid token, server down, CORS with no console errors. Lint, production build and `npm audit` are clean.
 - Known limitations: no refresh tokens (the session ends after 8 hours), no automated frontend tests, the room page does not contain the call yet.
+
+## Step 4: Realtime authentication, room verification and participants (complete)
+
+- The realtime server authenticates every socket during the handshake: it forwards the token to Laravel (`GET /api/user`) and refuses the connection (`unauthorized` or `auth_unavailable`) before any event handler exists. The token travels in the handshake `auth` payload, not in the URL, so it does not end up in access logs.
+- Joining takes the real room code. The server asks Laravel (`GET /api/rooms/{code}`, with the user's own token) whether the room exists and is active, and answers with a clear error: invalid code, not found, ended, full, session expired, or server unavailable.
+- Identity is never taken from the client: name and id come from Laravel, and `from` on relayed signaling messages is set by the server.
+- Decision: the capacity check and the join run in one synchronous block after the Laravel call, so two simultaneous joins cannot both take the last free slot. A second join from the same socket is rejected, including a concurrent one.
+- Decision: the server is split into `laravel.js` (API client with typed errors), `app.js` (server factory) and `server.js` (entry point), so tests can start it on a random port against a fake Laravel.
+- Participant list (FR-8, server side): the join answer lists the current members with their names, and `peer-joined` and `peer-left` keep clients in sync. The React room page will display it in the next step.
+- Dependency: `socket.io-client` is a dev dependency used by tests. The same `ws` override as the frontend (^8.23.1) removes advisory GHSA-37g9-w4hg-h9qr; `npm audit` reports 0 vulnerabilities.
+- Tests: 15 automated tests (Node built-in runner) cover refused and accepted connections, join errors, participant list, announcements, the limit of 4, spoof-proof `from`, room isolation, malformed payloads, disconnects and revoked tokens. A 10-point manual checklist with the three real servers also passes.
+- Known limitations: a socket already inside a room keeps working until it disconnects even if its token is revoked (the token is re-checked on every join); no per-socket rate limiting yet; the participant list is not shown in the UI until the next step.
